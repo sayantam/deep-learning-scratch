@@ -311,3 +311,20 @@ def generate_batch(
     X_batch, y_batch = X[start : start + batch_size], y[start : start + batch_size]
 
     return X_batch, y_batch
+
+
+def tanh(x: ndarray) -> ndarray:
+    return np.tanh(x)
+
+
+def assert_same_shape(output: np.ndarray, output_grad: np.ndarray):
+    assert output.shape == output_grad.shape, f"""
+        Two tensors should have the same shape;
+        instead, first Tensor's shape is {tuple(output_grad.shape)}
+        and second Tensor's shape is {tuple(output.shape)}.
+        """
+    return None
+
+
+def dtanh(x: ndarray):
+    return 1 - np.tanh(x) * np.tanh(x)

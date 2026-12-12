@@ -9,6 +9,13 @@ def softmax(x: np.ndarray, axis=None) -> np.ndarray:
     return np.exp(x - special.logsumexp(x, axis=axis, keepdims=True))
 
 
+def batch_softmax(input_array: ndarray):
+    out = []
+    for row in input_array:
+        out.append(softmax(row, axis=1))
+    return np.stack(out)
+
+
 class SoftmaxCrossEntropyLoss(Loss):
     """
     A Softmax "softly" maximizes the highest probability of the class (a vector),

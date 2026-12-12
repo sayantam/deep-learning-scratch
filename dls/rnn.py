@@ -1,0 +1,485 @@
+import numbers
+from collections import deque
+from copy import deepcopy
+from math import prod
+
+import numpy as np
+from numpy import ndarray
+
+from dls.dnn import Loss
+from dls.dnn_ext import batch_softmax, softmax
+from dls.foundations import assert_same_shape, dtanh, tanh
+
+
+class NumberWithGrad:
+    def __init__(
+        self,
+        num: numbers.Real,
+        depends_on: list["NumberWithGrad"] | None = None,
+        creation_op: str = "",
+    ):
+        self.num = num
+        self.depends_on = depends_on or []
+        self.creation_op = creation_op
+        self.grad: numbers.Real | None = None
+
+    def __add__(self, other: numbers.Real) -> "NumberWithGrad":
+        other_num_with_grad = self.ensure_number(other)
+        return NumberWithGrad(
+            self.num + other_num_with_grad.num,
+            depends_on=[self, other_num_with_grad],
+            creation_op="add",
+        )
+
+    def __mul__(self, other: numbers.Real) -> "NumberWithGrad":
+        other_num_with_grad = self.ensure_number(other)
+        return NumberWithGrad(
+            self.num * other_num_with_grad.num,
+            depends_on=[self, other_num_with_grad],
+            creation_op="mul",
+        )
+
+    def backward(self, backward_grad: numbers.Real | None = None):
+        incoming = 1.0 if backward_grad is None else backward_grad
+        if self.grad is None:
+            self.grad = incoming
+        else:
+            self.grad += incoming
+
+        if self.creation_op == "add":
+            # send back on all previous operations
+            for d in self.depends_on:
+                d.backward(incoming)
+
+        if self.creation_op == "mul":
+            # For multiplication, each dependency receives the incoming gradient multiplied by every other dependency’s
+            # value. If:
+            # z = x₀ x₁ ⋯ xₙ₋₁,
+            # then
+            # ∂ z
+            # ──── = ∏_{j ≠ i} xⱼ.
+            # ∂ xᵢ
+            for i, d in enumerate(self.depends_on):
+                prod_xj = prod((o.num for j, o in enumerate(self.depends_on) if j != i))
+                d.backward(prod_xj * incoming)
+
+    @classmethod
+    def ensure_number(cls, num: "numbers.Real | NumberWithGrad") -> "NumberWithGrad":
+        if isinstance(num, cls):
+            return num
+        return NumberWithGrad(num)
+
+
+class RNNNode:
+    def __init__(self) -> None:
+        self.X_out: ndarray
+        self.H_out: ndarray
+        self.H_int: ndarray | None = None
+        self.Z: ndarray | None = None
+        self.H_in: ndarray | None = None
+        self.X_in: ndarray | None = None
+
+    def forward(
+        self, x_in: ndarray, H_in: ndarray, params_dict: dict[str, dict[str, ndarray]]
+    ) -> tuple[ndarray, ndarray]:
+        self.X_in = x_in
+        self.H_in = H_in
+        # concatenate the input and hidden state
+        self.Z = np.column_stack((self.X_in, self.H_in))
+        # updated hidden state
+        self.H_int = (
+            np.dot(self.Z, params_dict["W_f"]["value"]) + params_dict["B_f"]["value"]
+        )
+        self.H_out = tanh(self.H_int)
+        self.X_out = (
+            np.dot(self.H_out, params_dict["W_v"]["value"])
+            + params_dict["B_v"]["value"]
+        )
+        return self.X_out, self.H_out
+
+    def backward(
+        self,
+        X_out_grad: ndarray,
+        H_out_grad: ndarray,
+        params_dict: dict[str, dict[str, ndarray]],
+    ) -> tuple[ndarray, ndarray]:
+        assert_same_shape(X_out_grad, self.X_out)
+        assert_same_shape(H_out_grad, self.H_out)
+        params_dict["W_v"]["deriv"] += np.dot(self.H_out.T, X_out_grad)
+        params_dict["B_v"]["deriv"] += X_out_grad.sum(axis=0)
+        dh = np.dot(X_out_grad, params_dict["W_v"]["value"].T)
+        dh += H_out_grad
+        dH_int = dh * dtanh(self.H_int)
+        params_dict["W_f"]["deriv"] += np.dot(self.Z.T, dH_int)
+        params_dict["B_f"]["deriv"] += dH_int.sum(axis=0)
+        dz = np.dot(dH_int, params_dict["W_f"]["value"].T)
+        X_in_grad = dz[:, : self.X_in.shape[1]]
+        H_in_grad = dz[:, self.X_in.shape[1] :]
+        assert_same_shape(X_out_grad, self.X_out)
+        assert_same_shape(H_out_grad, self.H_out)
+        return X_in_grad, H_in_grad
+
+
+class RNNLayer:
+    def __init__(
+        self, hidden_size: int, output_size: int, weight_scale: float | None = None
+    ):
+        self.hidden_size = hidden_size
+        self.output_size = output_size
+        self.weight_scale = weight_scale
+        self.start_H = np.zeros((1, hidden_size))
+        self.first = True
+
+    def _init_params(self, inputs: ndarray):
+        self.cells = [RNNNode() for _ in range(inputs.shape[1])]
+        self.vocab_size = inputs.shape[2]
+        if self.weight_scale is None:
+            self.weight_scale = 2 / (self.vocab_size + self.output_size)
+        self.params = {key: {} for key in ("W_f", "B_f", "W_v", "B_v")}
+        for key, normal_size in {
+            "W_f": (self.hidden_size + self.vocab_size, self.hidden_size),
+            "B_f": (1, self.hidden_size),
+            "W_v": (self.hidden_size, self.output_size),
+            "B_v": (1, self.output_size),
+        }.items():
+            self.params[key]["value"] = np.random.normal(
+                loc=0.0, scale=self.weight_scale, size=normal_size
+            )
+            self.params[key]["deriv"] = np.zeros_like(self.params[key]["value"])
+
+    def clear_gradients(self):
+        for key in self.params:
+            self.params[key]["deriv"] = np.zeros_like(self.params[key]["deriv"])
+
+    def forward(self, x_seq_in: ndarray) -> ndarray:
+        if self.first:
+            self._init_params(x_seq_in)
+            self.first = False
+        batch_size = x_seq_in.shape[0]
+        H_in = np.repeat(np.copy(self.start_H), batch_size, axis=0)
+        seq_length = x_seq_in.shape[1]
+        x_seq_out = np.zeros((batch_size, seq_length, self.output_size))
+        for t in range(seq_length):
+            x_in = x_seq_in[:, t, :]
+            y_out, H_in = self.cells[t].forward(x_in, H_in, self.params)
+            x_seq_out[:, t, :] = y_out
+        self.start_H = H_in.mean(axis=0, keepdims=True)
+        return x_seq_out
+
+    def backward(self, x_seq_out_grad: ndarray) -> ndarray:
+        batch_size = x_seq_out_grad.shape[0]
+        h_in_grad = np.zeros((batch_size, self.hidden_size))
+        seq_length = x_seq_out_grad.shape[1]
+        x_seq_in_grad = np.zeros((batch_size, seq_length, self.vocab_size))
+        for t in reversed(range(seq_length)):
+            x_out_grad = x_seq_out_grad[:, t, :]
+            grad_out, h_in_grad = self.cells[t].backward(
+                x_out_grad, h_in_grad, self.params
+            )
+            x_seq_in_grad[:, t, :] = grad_out
+        return x_seq_in_grad
+
+
+class RNNModel:
+    def __init__(
+        self, layers: list[RNNLayer], sequence_length: int, vocab_size: int, loss: Loss
+    ):
+        self.layers = layers
+        self.vocab_size = vocab_size
+        self.sequence_length = sequence_length
+        self.loss = loss
+        for layer in self.layers:
+            layer.sequence_length = self.sequence_length
+
+    def forward(self, x_batch: ndarray) -> ndarray:
+        for layer in self.layers:
+            x_batch = layer.forward(x_batch)
+        return x_batch
+
+    def backward(self, loss_grad: ndarray) -> ndarray:
+        for layer in reversed(self.layers):
+            loss_grad = layer.backward(loss_grad)
+        return loss_grad
+
+    def single_step(self, x_batch: ndarray, y_batch: ndarray) -> float | int:
+        x_batch_out = self.forward(x_batch)
+        loss = self.loss.forward(x_batch_out, y_batch)
+        loss_grad = self.loss.backward()
+        for layer in self.layers:
+            layer.clear_gradients()
+        self.backward(loss_grad)
+        return loss
+
+
+class RNNOptimizer:
+    def __init__(self, lr: float = 0.01, gradient_clipping: bool = True) -> None:
+        self.lr = lr
+        self.gradient_clipping = gradient_clipping
+        self.first = True
+        self.model = None
+
+    def step(self) -> None:
+
+        for layer in self.model.layers:
+            for key in layer.params:
+                if self.gradient_clipping:
+                    np.clip(
+                        layer.params[key]["deriv"], -2, 2, layer.params[key]["deriv"]
+                    )
+
+                self._update_rule(
+                    param=layer.params[key]["value"], grad=layer.params[key]["deriv"]
+                )
+
+    def _update_rule(self, **kwargs) -> None:
+        raise NotImplementedError()
+
+
+class SGD(RNNOptimizer):
+    def __init__(self, lr: float = 0.01, gradient_clipping: bool = True) -> None:
+        super().__init__(lr, gradient_clipping)
+
+    def _update_rule(self, **kwargs) -> None:
+
+        update = self.lr * kwargs["grad"]
+        kwargs["param"] -= update
+
+
+class AdaGrad(RNNOptimizer):
+    def __init__(self, lr: float = 0.01, gradient_clipping: bool = True) -> None:
+        super().__init__(lr, gradient_clipping)
+        self.eps = 1e-7
+
+    def step(self) -> None:
+        if self.first:
+            self.sum_squares = {}
+            for i, layer in enumerate(self.model.layers):
+                self.sum_squares[i] = {}
+                for key in layer.params.keys():
+                    self.sum_squares[i][key] = np.zeros_like(layer.params[key]["value"])
+
+            self.first = False
+
+        for i, layer in enumerate(self.model.layers):
+            for key in layer.params.keys():
+                if self.gradient_clipping:
+                    np.clip(
+                        layer.params[key]["deriv"], -2, 2, layer.params[key]["deriv"]
+                    )
+
+                self._update_rule(
+                    param=layer.params[key]["value"],
+                    grad=layer.params[key]["deriv"],
+                    sum_square=self.sum_squares[i][key],
+                )
+
+    def _update_rule(self, **kwargs) -> None:
+
+        # Update running sum of squares
+        kwargs["sum_square"] += self.eps + np.power(kwargs["grad"], 2)
+
+        # Scale learning rate by running sum of squareds=5
+        lr = np.divide(self.lr, np.sqrt(kwargs["sum_square"]))
+
+        # Use this to update parameters
+        kwargs["param"] -= lr * kwargs["grad"]
+
+
+class RNNTrainer:
+    def __init__(
+        self,
+        text_file: str,
+        model: RNNModel,
+        optimizer: RNNOptimizer,
+        batch_size: int = 32,
+    ):
+        with open(text_file, "r") as f:
+            self.data = f.read()
+        self.model = model
+        self.chars = list(set(self.data))
+        self.vocab_size = len(self.chars)
+        self.char_to_idx = {ch: i for i, ch in enumerate(self.chars)}
+        self.idx_to_char = {i: ch for i, ch in enumerate(self.chars)}
+        self.sequence_length = self.model.sequence_length
+        self.batch_size = batch_size
+        self.optimizer = optimizer
+        self.optimizer.model = model
+
+    def _generate_inputs_targets(self, start_pos: int):
+
+        inputs_indices = np.zeros((self.batch_size, self.sequence_length), dtype=int)
+        targets_indices = np.zeros((self.batch_size, self.sequence_length), dtype=int)
+
+        for i in range(self.batch_size):
+            inputs_indices[i, :] = np.array(
+                [
+                    self.char_to_idx[ch]
+                    for ch in self.data[
+                        start_pos + i : start_pos + self.sequence_length + i
+                    ]
+                ]
+            )
+            targets_indices[i, :] = np.array(
+                [
+                    self.char_to_idx[ch]
+                    for ch in self.data[
+                        start_pos + 1 + i : start_pos + self.sequence_length + 1 + i
+                    ]
+                ]
+            )
+
+        return inputs_indices, targets_indices
+
+    def _generate_one_hot_array(self, indices: ndarray):
+        """
+        param indices: numpy array of shape (batch_size, sequence_length)
+        return batch - numpy array of shape (batch_size, sequence_length, vocab_size)
+        """
+        batch = []
+        for seq in indices:
+            one_hot_sequence = np.zeros((self.sequence_length, self.vocab_size))
+
+            for i in range(self.sequence_length):
+                one_hot_sequence[i, seq[i]] = 1.0
+
+            batch.append(one_hot_sequence)
+
+        return np.stack(batch)
+
+    def sample_output(self, input_char: int, sample_length: int):
+        """
+        Generates a sample output using the current trained model, one character at a time.
+        param input_char: int - index of the character to use to start generating a sequence
+        param sample_length: int - the length of the sample output to generate
+        return txt: string - a string of length sample_length representing the sample output
+        """
+        indices = []
+
+        sample_model = deepcopy(self.model)
+
+        for i in range(sample_length):
+            input_char_batch = np.zeros((1, 1, self.vocab_size))
+
+            input_char_batch[0, 0, input_char] = 1.0
+
+            x_batch_out = sample_model.forward(input_char_batch)
+
+            x_softmax = batch_softmax(x_batch_out)
+
+            input_char = np.random.choice(range(self.vocab_size), p=x_softmax.ravel())
+
+            indices.append(input_char)
+
+        txt = "".join(self.idx_to_char[idx] for idx in indices)
+        return txt
+
+    def train(self, num_iterations: int, sample_every: int = 100):
+        """
+        Trains the "character generator" for a number of iterations.
+        Each "iteration" feeds a batch size of 1 through the neural network.
+        Continues until num_iterations is reached. Displays sample text generated using the latest version.
+        """
+        from IPython import display
+        from matplotlib import pyplot as plt
+
+        plt.style.use("seaborn-v0_8-white")
+
+        plot_iter = np.zeros((0,))
+        plot_loss = np.zeros((0,))
+
+        num_iter = 0
+        start_pos = 0
+
+        moving_average = deque(maxlen=100)
+        while num_iter < num_iterations:
+            if start_pos + self.sequence_length + self.batch_size + 1 > len(self.data):
+                start_pos = 0
+
+            ## Update the model
+            inputs_indices, targets_indices = self._generate_inputs_targets(start_pos)
+
+            inputs_batch, targets_batch = (
+                self._generate_one_hot_array(inputs_indices),
+                self._generate_one_hot_array(targets_indices),
+            )
+
+            loss = self.model.single_step(inputs_batch, targets_batch)
+            self.optimizer.step()
+
+            moving_average.append(loss)
+            ma_loss = np.mean(moving_average)
+
+            start_pos += self.batch_size
+
+            plot_iter = np.append(plot_iter, [num_iter])
+            plot_loss = np.append(plot_loss, [ma_loss])
+
+            if num_iter % 100 == 0:
+                plt.plot(plot_iter, plot_loss)
+                display.clear_output(wait=True)
+                plt.show()
+
+                sample_text = self.sample_output(
+                    self.char_to_idx[self.data[start_pos]], 200
+                )
+                print(sample_text)
+
+            num_iter += 1
+
+
+class Loss:
+    def __init__(self):
+        pass
+
+    def forward(self, prediction: ndarray, target: ndarray) -> float:
+
+        assert_same_shape(prediction, target)
+
+        self.prediction = prediction
+        self.target = target
+
+        self.output = self._output()
+
+        return self.output
+
+    def backward(self) -> ndarray:
+
+        self.input_grad = self._input_grad()
+
+        assert_same_shape(self.prediction, self.input_grad)
+
+        return self.input_grad
+
+    def _output(self) -> float:
+        raise NotImplementedError()
+
+    def _input_grad(self) -> ndarray:
+        raise NotImplementedError()
+
+
+class SoftmaxCrossEntropyLoss(Loss):
+    def __init__(self, eps: float = 1e-9) -> None:
+        super().__init__()
+        self.eps = eps
+        self.single_class = False
+
+    def _output(self) -> float:
+
+        out = []
+        for row in self.prediction:
+            out.append(softmax(row, axis=1))
+        softmax_preds = np.stack(out)
+
+        # clipping the softmax output to prevent numeric instability
+        self.softmax_preds = np.clip(softmax_preds, self.eps, 1 - self.eps)
+
+        # actual loss computation
+        softmax_cross_entropy_loss = -1.0 * self.target * np.log(self.softmax_preds) - (
+            1.0 - self.target
+        ) * np.log(1 - self.softmax_preds)
+
+        return np.sum(softmax_cross_entropy_loss)
+
+    def _input_grad(self) -> np.ndarray:
+
+        return self.softmax_preds - self.target
