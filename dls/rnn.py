@@ -5,10 +5,11 @@ from math import prod
 
 import numpy as np
 from numpy import ndarray
+from scipy.special import logsumexp
 
 from dls.dnn import Loss
-from dls.dnn_ext import batch_softmax, softmax
-from dls.foundations import assert_same_shape, dtanh, tanh
+from dls.dnn_ext import batch_softmax
+from dls.foundations import assert_same_shape, dtanh, sigmoid, tanh
 
 
 class NumberWithGrad:
@@ -133,19 +134,31 @@ class RNNLayer:
     def _init_params(self, inputs: ndarray):
         self.cells = [RNNNode() for _ in range(inputs.shape[1])]
         self.vocab_size = inputs.shape[2]
-        if self.weight_scale is None:
-            self.weight_scale = 2 / (self.vocab_size + self.output_size)
-        self.params = {key: {} for key in ("W_f", "B_f", "W_v", "B_v")}
-        for key, normal_size in {
-            "W_f": (self.hidden_size + self.vocab_size, self.hidden_size),
-            "B_f": (1, self.hidden_size),
-            "W_v": (self.hidden_size, self.output_size),
-            "B_v": (1, self.output_size),
-        }.items():
-            self.params[key]["value"] = np.random.normal(
-                loc=0.0, scale=self.weight_scale, size=normal_size
-            )
+        self._initialize_parameters(
+            {
+                "W_f": (self.hidden_size + self.vocab_size, self.hidden_size),
+                "B_f": (1, self.hidden_size),
+                "W_v": (self.hidden_size, self.output_size),
+                "B_v": (1, self.output_size),
+            }
+        )
+
+    def _initialize_parameters(self, shapes: dict[str, tuple[int, int]]):
+        self.params = {key: {} for key in shapes}
+        for key, normal_size in shapes.items():
+            if self.weight_scale is None and key.startswith("B_"):
+                self.params[key]["value"] = np.zeros(normal_size)
+            else:
+                scale = self.weight_scale
+                if scale is None:
+                    scale = np.sqrt(1.0 / normal_size[0])
+                self.params[key]["value"] = np.random.normal(
+                    loc=0.0, scale=scale, size=normal_size
+                )
             self.params[key]["deriv"] = np.zeros_like(self.params[key]["value"])
+
+    def reset_hidden_state(self):
+        self.start_H = np.zeros((1, self.hidden_size))
 
     def clear_gradients(self):
         for key in self.params:
@@ -178,6 +191,165 @@ class RNNLayer:
             )
             x_seq_in_grad[:, t, :] = grad_out
         return x_seq_in_grad
+
+
+class LSTMNode:
+    def forward(self, X_in, H_in, C_in, params_dict):
+        self.X_in, self.C_in = X_in, C_in
+        self.Z = np.column_stack((X_in, H_in))
+
+        def gate(name):
+            return (
+                self.Z @ params_dict[f"W_{name}"]["value"]
+                + params_dict[f"B_{name}"]["value"]
+            )
+
+        self.f = sigmoid(gate("f"))
+        self.i = sigmoid(gate("i"))
+        self.C_bar = tanh(gate("c"))
+        self.o = sigmoid(gate("o"))
+        self.C_out = self.f * C_in + self.i * self.C_bar
+        self.H_out = self.o * tanh(self.C_out)
+        self.X_out = (
+            self.H_out @ params_dict["W_v"]["value"] + params_dict["B_v"]["value"]
+        )
+        return self.X_out, self.H_out, self.C_out
+
+    def backward(self, X_out_grad, H_out_grad, C_out_grad, params_dict):
+        assert_same_shape(X_out_grad, self.X_out)
+        assert_same_shape(H_out_grad, self.H_out)
+        assert_same_shape(C_out_grad, self.C_out)
+        params_dict["W_v"]["deriv"] += self.H_out.T @ X_out_grad
+        params_dict["B_v"]["deriv"] += X_out_grad.sum(axis=0)
+        dh = X_out_grad @ params_dict["W_v"]["value"].T + H_out_grad
+        tanh_c = tanh(self.C_out)
+        dc = C_out_grad + dh * self.o * (1 - tanh_c**2)
+        gate_grads = {
+            "f": dc * self.C_in * self.f * (1 - self.f),
+            "i": dc * self.C_bar * self.i * (1 - self.i),
+            "c": dc * self.i * (1 - self.C_bar**2),
+            "o": dh * tanh_c * self.o * (1 - self.o),
+        }
+        dz = np.zeros_like(self.Z)
+        for name, grad in gate_grads.items():
+            params_dict[f"W_{name}"]["deriv"] += self.Z.T @ grad
+            params_dict[f"B_{name}"]["deriv"] += grad.sum(axis=0)
+            dz += grad @ params_dict[f"W_{name}"]["value"].T
+        size = self.X_in.shape[1]
+        return dz[:, :size], dz[:, size:], dc * self.f
+
+
+class LSTMLayer(RNNLayer):
+    def __init__(
+        self, hidden_size: int, output_size: int, weight_scale: float | None = None
+    ):
+        super().__init__(hidden_size, output_size, weight_scale)
+        self.start_C = np.zeros((1, hidden_size))
+
+    def _init_params(self, inputs: ndarray):
+        self.vocab_size = inputs.shape[2]
+        self.cells = [LSTMNode() for _ in range(inputs.shape[1])]
+        shapes = {}
+        for gate in ("f", "i", "c", "o"):
+            shapes[f"W_{gate}"] = (self.vocab_size + self.hidden_size, self.hidden_size)
+            shapes[f"B_{gate}"] = (1, self.hidden_size)
+        shapes["W_v"] = (self.hidden_size, self.output_size)
+        shapes["B_v"] = (1, self.output_size)
+        self._initialize_parameters(shapes)
+
+    def reset_hidden_state(self):
+        super().reset_hidden_state()
+        self.start_C = np.zeros((1, self.hidden_size))
+
+    def forward(self, x_seq_in: ndarray) -> ndarray:
+        if self.first:
+            self._init_params(x_seq_in)
+            self.first = False
+        batch_size, seq_length = x_seq_in.shape[:2]
+        h = np.repeat(self.start_H, batch_size, axis=0)
+        c = np.repeat(self.start_C, batch_size, axis=0)
+        output = np.zeros((batch_size, seq_length, self.output_size))
+        for t in range(seq_length):
+            output[:, t, :], h, c = self.cells[t].forward(
+                x_seq_in[:, t, :], h, c, self.params
+            )
+        self.start_H = h.mean(axis=0, keepdims=True)
+        self.start_C = c.mean(axis=0, keepdims=True)
+        return output
+
+    def backward(self, x_seq_out_grad: ndarray) -> ndarray:
+        batch_size, seq_length = x_seq_out_grad.shape[:2]
+        dh = np.zeros((batch_size, self.hidden_size))
+        dc = np.zeros_like(dh)
+        dx = np.zeros((batch_size, seq_length, self.vocab_size))
+        for t in reversed(range(seq_length)):
+            dx[:, t, :], dh, dc = self.cells[t].backward(
+                x_seq_out_grad[:, t, :], dh, dc, self.params
+            )
+        return dx
+
+
+class GRUNode:
+    def forward(self, X_in, H_in, params_dict):
+        self.X_in, self.H_in = X_in, H_in
+
+        def gate(name):
+            return (
+                X_in @ params_dict[f"W_x{name}"]["value"]
+                + H_in @ params_dict[f"W_h{name}"]["value"]
+                + params_dict[f"B_{name}"]["value"]
+            )
+
+        self.r = sigmoid(gate("r"))
+        self.u = sigmoid(gate("u"))
+        self.h_reset = self.r * H_in
+        self.h_bar = tanh(
+            X_in @ params_dict["W_xh"]["value"]
+            + self.h_reset @ params_dict["W_hh"]["value"]
+            + params_dict["B_h"]["value"]
+        )
+        self.H_out = self.u * H_in + (1 - self.u) * self.h_bar
+        self.X_out = (
+            self.H_out @ params_dict["W_v"]["value"] + params_dict["B_v"]["value"]
+        )
+        return self.X_out, self.H_out
+
+    def backward(self, X_out_grad, H_out_grad, params_dict):
+        assert_same_shape(X_out_grad, self.X_out)
+        assert_same_shape(H_out_grad, self.H_out)
+        params_dict["W_v"]["deriv"] += self.H_out.T @ X_out_grad
+        params_dict["B_v"]["deriv"] += X_out_grad.sum(axis=0)
+        dh = X_out_grad @ params_dict["W_v"]["value"].T + H_out_grad
+        du = dh * (self.H_in - self.h_bar) * self.u * (1 - self.u)
+        dh_bar = dh * (1 - self.u) * (1 - self.h_bar**2)
+        params_dict["W_xh"]["deriv"] += self.X_in.T @ dh_bar
+        params_dict["W_hh"]["deriv"] += self.h_reset.T @ dh_bar
+        params_dict["B_h"]["deriv"] += dh_bar.sum(axis=0)
+        dx = dh_bar @ params_dict["W_xh"]["value"].T
+        dh_reset = dh_bar @ params_dict["W_hh"]["value"].T
+        dh_in = dh * self.u + dh_reset * self.r
+        dr = dh_reset * self.H_in * self.r * (1 - self.r)
+        for name, grad in (("r", dr), ("u", du)):
+            params_dict[f"W_x{name}"]["deriv"] += self.X_in.T @ grad
+            params_dict[f"W_h{name}"]["deriv"] += self.H_in.T @ grad
+            params_dict[f"B_{name}"]["deriv"] += grad.sum(axis=0)
+            dx += grad @ params_dict[f"W_x{name}"]["value"].T
+            dh_in += grad @ params_dict[f"W_h{name}"]["value"].T
+        return dx, dh_in
+
+
+class GRULayer(RNNLayer):
+    def _init_params(self, inputs: ndarray):
+        self.vocab_size = inputs.shape[2]
+        self.cells = [GRUNode() for _ in range(inputs.shape[1])]
+        shapes = {}
+        for gate in ("r", "u", "h"):
+            shapes[f"W_x{gate}"] = (self.vocab_size, self.hidden_size)
+            shapes[f"W_h{gate}"] = (self.hidden_size, self.hidden_size)
+            shapes[f"B_{gate}"] = (1, self.hidden_size)
+        shapes["W_v"] = (self.hidden_size, self.output_size)
+        shapes["B_v"] = (1, self.output_size)
+        self._initialize_parameters(shapes)
 
 
 class RNNModel:
@@ -465,20 +637,9 @@ class SoftmaxCrossEntropyLoss(Loss):
 
     def _output(self) -> float:
 
-        out = []
-        for row in self.prediction:
-            out.append(softmax(row, axis=1))
-        softmax_preds = np.stack(out)
-
-        # clipping the softmax output to prevent numeric instability
-        self.softmax_preds = np.clip(softmax_preds, self.eps, 1 - self.eps)
-
-        # actual loss computation
-        softmax_cross_entropy_loss = -1.0 * self.target * np.log(self.softmax_preds) - (
-            1.0 - self.target
-        ) * np.log(1 - self.softmax_preds)
-
-        return np.sum(softmax_cross_entropy_loss)
+        log_probs = self.prediction - logsumexp(self.prediction, axis=-1, keepdims=True)
+        self.softmax_preds = np.exp(log_probs)
+        return -np.sum(self.target * log_probs)
 
     def _input_grad(self) -> np.ndarray:
 
